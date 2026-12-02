@@ -98,6 +98,14 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 </header>
 <main>
 
+<div class="card" id="goalCard">
+  <div class="row">
+    <label>目前點數 <input type="number" id="ptsNow" step="10" inputmode="numeric" placeholder="0"></label>
+    <label>目標點數 <input type="number" id="ptsGoal" step="10" inputmode="numeric" placeholder="選填"></label>
+  </div>
+  <div class="muted" id="goalInfo" style="margin-top:6px"></div>
+</div>
+
 <!-- ====================== 記錄 ====================== -->
 <section id="rec" class="on">
   <div id="recError"></div>
@@ -174,14 +182,14 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; }
   </div>
 
   <div class="card hidden" id="advResult">
-    <h2>長期優勢（0 = 最佳，負數 = 長期少消幾顆）</h2>
+    <h2 id="heatTitle"></h2>
     <div class="axis"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span></div>
     <div class="board heat" id="heatBoard"></div>
-    <div class="muted" style="text-align:center">格子上方是屬性，大字是長期差距，小字是這一步期望消除數</div>
+    <div class="muted" style="text-align:center" id="heatHint"></div>
     <div id="greedyNote"></div>
     <table id="rankTable"></table>
-    <div class="row" style="margin-top:10px">
-      <button class="btn" id="verifyBtn">蒙地卡羅驗證前 5 名（約 3–10 秒）</button>
+    <div class="row" id="verifyRow" style="margin-top:10px">
+      <button class="btn" id="verifyBtn">蒙地卡羅驗證前 5 名（離目標越遠越久）</button>
     </div>
     <div id="verifyOut"></div>
   </div>
@@ -205,6 +213,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 const N = 5;
 let SYM = ["水","火","木","光","暗"];
 let STATE = null;
+let advCache = null, advSeq = 0, goSeq = 0;   // seq：丟掉過期的建議回應
 
 // ---------------- 小工具 ----------------
 const $ = (id) => document.getElementById(id);
@@ -268,16 +277,55 @@ function makeEditor(boardEl, palEl, getRows, setRows, withUnknown, changedFn) {
   return { redraw };
 }
 
+// ---------------- 點數目標 ----------------
+const PER_ORB = 10;              // 每顆 10 點，自己刪的那顆也算
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
+};
+function numOf(el) { const v = el.value.trim(); return v === "" ? null : parseInt(v, 10); }
+// 只填目標時，目前點數當作 0；沒填目標 = 長期模式
+function goalReq() {
+  const goal = numOf($("ptsGoal"));
+  return goal == null ? {} : { points: numOf($("ptsNow")) ?? 0, goal };
+}
+function showGoal() {
+  const g = goalReq();
+  $("goalInfo").textContent = g.goal == null
+    ? "填目標點數 → 建議「最快達標」的位置；留空 → 長期平均模式。每顆 10 點（含自己刪的）。"
+    : g.points >= g.goal ? "🎉 已達標"
+    : `最快達標模式：還差 ${g.goal - g.points} 點（${Math.ceil((g.goal - g.points) / PER_ORB)} 顆，含自己刪的）`;
+}
+let goalTimer = null;
+function goalChanged() {
+  store.set("ptsNow", $("ptsNow").value); store.set("ptsGoal", $("ptsGoal").value);
+  showGoal();
+  // 舊建議是用舊點數算的，先清掉以免誤用
+  advCache = null; advSeq++; goSeq++;
+  $("curAdvNote").textContent = "";
+  $("advResult").classList.add("hidden");
+  if (STATE) drawCurrent();
+  clearTimeout(goalTimer);
+  goalTimer = setTimeout(() => { if (STATE && $("showAdv").checked) loadAdvForCurrent(); }, 400);
+}
+$("ptsNow").value = store.get("ptsNow") || ""; $("ptsGoal").value = store.get("ptsGoal") || "";
+$("ptsNow").oninput = $("ptsGoal").oninput = goalChanged;
+showGoal();
+// 記住每一步自動加了幾點，復原時才能扣回來：[{step: 儲存後的總步數, gain}]
+function gains() { try { return JSON.parse(store.get("gains")) || []; } catch (e) { return []; } }
+function addPoints(d) { $("ptsNow").value = Math.max(0, (numOf($("ptsNow")) ?? 0) + d); goalChanged(); }
+
 // ---------------- 分頁 ----------------
 document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
   document.querySelectorAll("nav button").forEach(x => x.classList.toggle("on", x === b));
   document.querySelectorAll("section").forEach(s => s.classList.toggle("on", s.id === b.dataset.tab));
+  $("goalCard").classList.toggle("hidden", b.dataset.tab === "stat");
   try { localStorage.setItem("tab", b.dataset.tab); } catch (e) {}
 });
 try { const t = localStorage.getItem("tab"); if (t) document.querySelector(`nav button[data-tab=${t}]`)?.click(); } catch (e) {}
 
 // ================= 記錄 =================
-let delSel = null, resRows = null, beforeRows = null, newRows = blank(), advCache = null;
+let delSel = null, resRows = null, beforeRows = null, newRows = blank();
 let resEditor = null, newEditor = null;
 
 async function loadState() {
@@ -309,18 +357,27 @@ function drawCurrent() {
 
 async function loadAdvForCurrent() {
   if (!STATE.board) return;
+  const seq = ++advSeq;
   $("curAdvNote").innerHTML = `<span class="spin"></span> 計算建議中…`;
   try {
-    advCache = await api("/api/advise", { rows: STATE.board });
-    const b = advCache.order[0];
-    $("curAdvNote").textContent = `★ 建議刪 ${pos(b)}；2、3 = 次佳。長期差距：` +
-      advCache.order.slice(1, 3).map(a => `${pos(a)} ${advCache.adv[a].toFixed(2)}`).join("、");
-  } catch (e) { $("curAdvNote").textContent = "建議失敗：" + e.message; }
+    const r = await api("/api/advise", { rows: STATE.board, ...goalReq() });
+    if (seq !== advSeq) return;
+    if (r.mode === "done") { advCache = null; $("curAdvNote").textContent = "已達標，不需要再刪"; drawCurrent(); return; }
+    advCache = r;
+    const b = r.order[0], next = r.order.slice(1, 3);
+    $("curAdvNote").textContent = r.mode === "target"
+      ? `★ 建議刪 ${pos(b)}：約 ${r.steps[b].toFixed(1)} 步達標，這步就達標 ${(100 * r.win[b]).toFixed(0)}%。次佳多花：` +
+        next.map(a => `${pos(a)} ${(-r.adv[a]).toFixed(2)} 步`).join("、")
+      : `★ 建議刪 ${pos(b)}；2、3 = 次佳。長期差距：` + next.map(a => `${pos(a)} ${r.adv[a].toFixed(2)}`).join("、");
+  } catch (e) {
+    if (seq !== advSeq) return;
+    $("curAdvNote").textContent = "建議失敗：" + e.message;
+  }
   drawCurrent();
 }
 $("showAdv").onchange = () => {
   try { localStorage.setItem("showAdv", $("showAdv").checked ? "1" : ""); } catch (e) {}
-  if ($("showAdv").checked) loadAdvForCurrent(); else { $("curAdvNote").textContent = ""; drawCurrent(); }
+  if ($("showAdv").checked) loadAdvForCurrent(); else { advSeq++; $("curAdvNote").textContent = ""; drawCurrent(); }
 };
 try { $("showAdv").checked = !!localStorage.getItem("showAdv"); } catch (e) {}
 
@@ -358,10 +415,20 @@ async function saveStep(force) {
       $("forceStep").classList.remove("hidden");
       return;
     }
+    // 先更新點數再重新載入，建議才會用新的點數計算
+    const tracking = numOf($("ptsGoal")) != null || numOf($("ptsNow")) != null;
+    let ptsNote = "";
+    if (tracking && elim != null) {
+      const gain = PER_ORB * (1 + elim);
+      store.set("gains", JSON.stringify([...gains(), { step: STATE.n_steps + 1, gain }].slice(-200)));
+      addPoints(gain);
+      ptsNote = `（+${gain} 點）`;
+    } else if (tracking) ptsNote = "。沒填消除數，請手動更新「目前點數」";
     await loadState();
-    const note = r.warn ? "已儲存，但請確認：" + r.warn : r.forced ? "已強制儲存（分析時這一步會被排除）" : "已儲存 ✓";
-    msg($("recError"), r.warn || r.forced ? "warn" : "ok", note);
-    setTimeout(() => { if ($("recError").textContent.startsWith("已儲存")) msg($("recError"), "", ""); }, 2500);
+    const note = (r.warn ? "已儲存，但請確認：" + r.warn : r.forced ? "已強制儲存（分析時這一步會被排除）" : "已儲存 ✓") + ptsNote;
+    const attention = r.warn || r.forced || (tracking && elim == null);
+    msg($("recError"), attention ? "warn" : "ok", note);
+    if (!attention) setTimeout(() => { if ($("recError").textContent === note) msg($("recError"), "", ""); }, 2500);
     window.scrollTo({ top: 0, behavior: "smooth" });
   } catch (e) { msg($("resMsg"), "err", e.message); }
   finally { busy(btn, false); }
@@ -371,7 +438,20 @@ $("forceStep").onclick = () => saveStep(true);
 
 $("undo").onclick = async () => {
   if (!confirm("刪除紀錄檔中的最後一步？")) return;
-  try { const r = await api("/api/undo", {}); await loadState(); msg($("recError"), "ok", "已刪除" + r.removed); }
+  try {
+    const before = STATE.n_steps, r = await api("/api/undo", {});
+    let note = "已刪除" + r.removed;
+    if (r.removed === "最後一步") {
+      const g = gains(), last = g[g.length - 1];
+      if (last && last.step === before) {
+        store.set("gains", JSON.stringify(g.slice(0, -1)));
+        addPoints(-last.gain);
+        note += `（-${last.gain} 點）`;
+      } else if (numOf($("ptsNow")) != null) note += "，請確認「目前點數」是否要修改";
+    }
+    await loadState();
+    msg($("recError"), "ok", note);
+  }
   catch (e) { msg($("recError"), "err", e.message); }
 };
 
@@ -410,9 +490,12 @@ function heatColor(v) {           // v <= 0；0 = 最佳（綠），越負越紅
 $("advGo").onclick = async () => {
   if (advRows.join("").includes("?")) { msg($("advMsg"), "err", "盤面還有「?」沒填"); return; }
   busy($("advGo"), true);
+  const seq = ++goSeq, rows = [...advRows], goal = goalReq();
   try {
-    const r = await api("/api/advise", { rows: advRows });
-    advLast = { rows: [...advRows], res: r };
+    const r = await api("/api/advise", { rows, ...goal });
+    if (seq !== goSeq) return;       // 計算途中改了點數
+    if (r.mode === "done") { $("advResult").classList.add("hidden"); msg($("advMsg"), "ok", "已達標，不需要再刪"); return; }
+    advLast = { rows, res: r, goal };
     msg($("advMsg"), r.has_match ? "warn" : "", r.has_match ? "注意：這個盤面本身已有三連（遊戲中應該已經消掉了），照樣計算。" : "");
     renderAdvice(r);
   } catch (e) { msg($("advMsg"), "err", e.message); }
@@ -421,25 +504,55 @@ $("advGo").onclick = async () => {
 function renderAdvice(r) {
   $("advResult").classList.remove("hidden");
   $("verifyOut").innerHTML = "";
+  const target = r.mode === "target";
+  $("heatTitle").textContent = target
+    ? `最快達標：還差 ${r.gap} 點，約 ${r.steps[r.order[0]].toFixed(1)} 步（格子：0 = 最快，+ = 多花幾步）`
+    : "長期優勢（0 = 最佳，負數 = 長期少消幾顆）";
+  $("heatHint").textContent = target ? "格子上方是屬性，大字是比最佳多花的步數，小字是這一步期望得分"
+    : "格子上方是屬性，大字是長期差距，小字是這一步期望消除數";
   const el = $("heatBoard"); el.innerHTML = "";
   const best = r.order[0];
   for (let i = 0; i < N * N; i++) {
     const d = document.createElement("div");
     d.className = "cell" + (i === best ? " best" : "");
-    d.style.background = heatColor(r.adv[i]);
+    d.style.background = heatColor(r.adv[i] * (target ? 5 : 1));   // 多花 1 步 ≈ 少消 5 顆
     d.innerHTML = `<span class="sym">${esc(cellAt(advLast.rows, i))}${i === best ? " ★" : ""}</span>` +
-      `<span class="v">${r.adv[i] > -0.005 ? "0" : r.adv[i].toFixed(1)}</span><span class="sym">${r.imm[i].toFixed(1)}</span>`;
+      `<span class="v">${r.adv[i] > -0.005 ? "0" : target ? "+" + (-r.adv[i]).toFixed(2) : r.adv[i].toFixed(1)}</span>` +
+      `<span class="sym">${target ? r.gain[i].toFixed(0) : r.imm[i].toFixed(1)}</span>`;
     el.appendChild(d);
+  }
+  if (target) {
+    $("greedyNote").innerHTML = "";
+    $("rankTable").innerHTML = "<tr><th>名次</th><th>位置</th><th class='num'>預計步數</th><th class='num'>這步期望得分</th><th class='num'>這步就達標</th></tr>" +
+      r.order.slice(0, 8).map((a, k) => `<tr><td>${k + 1}</td><td>${pos(a)} ${esc(cellAt(advLast.rows, a))}</td><td class="num">${r.steps[a].toFixed(2)}</td><td class="num">${r.gain[a].toFixed(1)}</td><td class="num">${(100 * r.win[a]).toFixed(1)}%</td></tr>`).join("");
+    return;
   }
   $("greedyNote").innerHTML = r.greedy != null
     ? `<div class="msg warn">單步最多的是 ${pos(r.greedy)}（期望 ${r.imm[r.greedy].toFixed(2)} 顆），但長期來看比最佳少 ${(-r.adv[r.greedy]).toFixed(2)} 顆。</div>` : "";
   $("rankTable").innerHTML = "<tr><th>名次</th><th>位置</th><th class='num'>這一步期望消除</th><th class='num'>長期差距</th></tr>" +
     r.order.slice(0, 8).map((a, k) => `<tr><td>${k + 1}</td><td>${pos(a)} ${esc(cellAt(advLast.rows, a))}</td><td class="num">${r.imm[a].toFixed(2)}</td><td class="num">${r.adv[a].toFixed(2)}</td></tr>`).join("");
 }
+function renderTargetVerify(r, res) {
+  const top = r.results[0], model = r.results.find(x => x.a === res.order[0]);
+  const note = top.a === res.order[0] ? ["ok", `模擬第一名也是 ${pos(top.a)}，和模型建議相同。`]
+    : model.diff > 2 * model.se ? ["warn", `模擬中 ${pos(top.a)} 比模型建議的 ${pos(model.a)} 快 ${model.diff.toFixed(2)} 步，超過 2 倍標準誤，建議改選 ${pos(top.a)}。`]
+    : ["ok", `模擬第一名是 ${pos(top.a)}，但和模型建議的 ${pos(model.a)} 還分不出高下。`];
+  $("verifyOut").innerHTML = `<div class="msg ${note[0]}">${note[1]}</div>` +
+    `<div class="muted" style="margin:8px 0">每個候選各玩 ${r.rollouts} 局，數實際幾步達標。差距小於約 2 倍標準誤時，還分不出哪個比較快。` +
+    (r.cut ? `其中 ${(100 * r.cut).toFixed(0)}% 的局玩滿 ${r.horizon} 步仍未達標，剩餘步數用模型估計。` : "") + "</div>" +
+    "<table><tr><th>名次</th><th>位置</th><th class='num'>模型預計</th><th class='num'>模擬平均</th><th class='num'>與第一差</th><th class='num'>±標準誤</th></tr>" +
+    r.results.map((x, k) => `<tr><td>${k + 1}${k === 0 ? " ★" : ""}</td><td>${pos(x.a)}</td><td class="num">${res.steps[x.a].toFixed(2)}</td><td class="num">${x.mean.toFixed(2)}</td><td class="num">${x.diff.toFixed(3)}</td><td class="num">${x.se == null ? "" : x.se.toFixed(3)}</td></tr>`).join("") + "</table>";
+}
 $("verifyBtn").onclick = async () => {
   if (!advLast) return;
   busy($("verifyBtn"), true, "模擬中…");
+  const last = advLast, seq = goSeq;
   try {
+    if (last.res.mode === "target") {
+      const r = await api("/api/verify_target", { rows: last.rows, ...last.goal, top: 5, rollouts: 1000 });
+      if (seq === goSeq) renderTargetVerify(r, last.res);   // 模擬途中改了點數或重算就丟掉
+      return;
+    }
     const r = await api("/api/verify", { rows: advLast.rows, top: 5, rollouts: 200, horizon: 20 });
     const imm = advLast.res.imm;
     const differs = r.results[0].a !== advLast.res.order[0];

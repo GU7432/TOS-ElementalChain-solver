@@ -6,7 +6,7 @@ TOS 消珠助手 — 網頁介面（後端）
   uv run tos_web.py --host 0.0.0.0     # 同一個 Wi-Fi 的手機也能連（會印出網址）
 
 功能：
-  建議：輸入盤面 → 長期期望值熱力圖、排名、rollout 驗證
+  建議：輸入盤面 → 有填目前／目標點數：最快達標；沒填：長期期望值熱力圖、排名、rollout 驗證
   記錄：選刪除位置、填消除數（選填）、填結果盤面 → 檢查後寫入紀錄檔
   統計：每步消除數統計、天降機率分析
 """
@@ -25,6 +25,7 @@ from pydantic import BaseModel
 
 import tos_advisor as adv
 import tos_refill as rf
+import tos_target as tgt
 from tos_solver import N, find_matches
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -40,7 +41,8 @@ async def lifespan(app):
 
 
 app = FastAPI(title="TOS 消珠助手", lifespan=lifespan)
-CFG = {"log": os.path.join(HERE, "refill_log.txt"), "model": adv.DEFAULT_MODEL}
+CFG = {"log": os.path.join(HERE, "refill_log.txt"), "model": adv.DEFAULT_MODEL,
+       "target_model": tgt.DEFAULT_TARGET_MODEL}
 _lock = threading.Lock()
 _net = {}
 _pool = {}
@@ -52,6 +54,14 @@ def get_net():
             raise HTTPException(400, f"找不到模型檔 {CFG['model']}，請先執行 tos_advisor.py train")
         _net["net"], _net["rho"], _net["meta"] = adv.ValueNet.load(CFG["model"])
     return _net["net"], _net["rho"], _net["meta"]
+
+
+def get_target_net():
+    if "target" not in _net:
+        if not os.path.exists(CFG["target_model"]):
+            raise HTTPException(400, f"找不到達標模型檔 {CFG['target_model']}，請先執行 tos_target.py train")
+        _net["target"], _ = tgt.TargetNet.load(CFG["target_model"])
+    return _net["target"]
 
 
 def get_pool():
@@ -127,11 +137,23 @@ class BoardReq(BaseModel):
     rows: list[str]
 
 
+class AdviseReq(BoardReq):
+    points: int | None = None    # 目前點數、目標點數：兩個都有填 → 最快達標模式
+    goal: int | None = None
+
+
 class VerifyReq(BaseModel):
     rows: list[str]
     top: int = 5
     rollouts: int = 200
     horizon: int = 20
+
+
+class VerifyTargetReq(BoardReq):
+    points: int
+    goal: int
+    top: int = 5
+    rollouts: int = 1000
 
 
 class StepReq(BaseModel):
@@ -152,23 +174,45 @@ def api_state():
 
 
 @app.post("/api/advise")
-def api_advise(req: BoardReq):
-    net, rho, meta = get_net()
+def api_advise(req: AdviseReq):
+    if (req.points is None) != (req.goal is None):
+        raise HTTPException(400, "目前點數和目標點數要一起填（都留空 = 長期模式）")
     try:
         b, _ = adv.parse_board("\n".join(req.rows))
     except ValueError as e:
         raise HTTPException(400, str(e))
     if "?" in "".join(req.rows):
         raise HTTPException(400, "盤面還有未填的格子（?）")
+    if req.goal is not None:
+        return advise_target(b, req.points, req.goal)
+    net, rho, meta = get_net()
     q, imm = adv.q_values(b, net, random.Random(1), chain_samples=64)
     best = max(q)
     order = sorted(range(N * N), key=lambda a: -q[a])
     greedy = max(range(N * N), key=lambda a: imm[a])
     return {
+        "mode": "long",
         "imm": imm, "adv": [x - best for x in q], "order": order,
         "greedy": greedy if imm[greedy] > imm[order[0]] + 1e-9 else None,
         "has_match": bool(find_matches(b)),
         "model": {"samples": meta.get("samples"), "rho": rho},
+    }
+
+
+def advise_target(b, points, goal):
+    n = tgt.orbs_needed(points, goal)
+    if n == 0:
+        return {"mode": "done"}
+    ev = tgt.analyze_actions(b, n, get_target_net(), random.Random(1))
+    order = tgt.rank_actions(ev)
+    best = ev[order[0]][0]
+    return {
+        "mode": "target", "need": n, "gap": goal - points, "order": order,
+        "steps": [t for t, _, _ in ev],
+        "adv": [best - t for t, _, _ in ev],       # 0 = 最快，負數 = 要多花幾步
+        "gain": [tgt.POINTS_PER_ORB * (1 + imm) for _, imm, _ in ev],
+        "win": [w for _, _, w in ev],
+        "has_match": bool(find_matches(b)),
     }
 
 
@@ -181,6 +225,24 @@ def api_verify(req: VerifyReq):
     res = adv.rollout_verify(b, cand, CFG["model"], max(20, min(req.rollouts, 2000)),
                              max(1, min(req.horizon, 60)), pool=get_pool())
     return {"results": res, "rollouts": req.rollouts, "horizon": req.horizon}
+
+
+@app.post("/api/verify_target")
+def api_verify_target(req: VerifyTargetReq):
+    try:
+        b, _ = adv.parse_board("\n".join(req.rows))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if "?" in "".join(req.rows):
+        raise HTTPException(400, "盤面還有未填的格子（?）")
+    n = tgt.orbs_needed(req.points, req.goal)
+    if n == 0:
+        raise HTTPException(400, "已經達標")
+    ev = tgt.analyze_actions(b, n, get_target_net(), random.Random(1))
+    cand = tgt.rank_actions(ev)[: max(2, min(req.top, 10))]
+    rollouts, horizon = max(100, min(req.rollouts, 5000)), 40
+    res, cut = tgt.rollout_verify(b, cand, n, CFG["target_model"], rollouts, horizon, pool=get_pool())
+    return {"results": res, "rollouts": rollouts, "horizon": horizon, "cut": cut}
 
 
 @app.post("/api/step")
@@ -301,9 +363,11 @@ def main():
     p.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = 讓同網路的手機也能連")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--log", default=CFG["log"], help="紀錄檔路徑")
-    p.add_argument("--model", default=CFG["model"])
+    p.add_argument("--model", default=CFG["model"], help="長期價值模型")
+    p.add_argument("--target-model", default=CFG["target_model"], help="最快達標模型")
     args = p.parse_args()
     CFG["log"], CFG["model"] = os.path.abspath(args.log), os.path.abspath(args.model)
+    CFG["target_model"] = os.path.abspath(args.target_model)
     print(f"紀錄檔：{CFG['log']}")
     print(f"電腦開啟：http://127.0.0.1:{args.port}")
     if args.host == "0.0.0.0" and lan_ip():
